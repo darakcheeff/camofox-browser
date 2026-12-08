@@ -29,6 +29,7 @@
  */
 
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   getUserPersistencePaths,
   loadPersistedStorageState,
@@ -175,7 +176,228 @@ export async function register(app, ctx, pluginConfig = {}) {
     activeSessions.clear();
   });
 
-  app.delete('/sessions/:userId/storage_state', ctx.auth(), async (req, res) => {
+  async function readJsonSafe(filePath) {
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  async function listProfilesData() {
+    const profileMap = new Map(); // userId -> profile summary
+    const rootDir = path.resolve(profileDir);
+
+    // 1. Scan persisted profiles on disk
+    let entries = [];
+    try {
+      entries = await fs.readdir(rootDir, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const hash = entry.name;
+      const userDir = path.join(rootDir, hash);
+      const metaPath = path.join(userDir, 'meta.json');
+      const storageStatePath = path.join(userDir, 'storage-state.json');
+
+      const [meta, state, stat] = await Promise.all([
+        readJsonSafe(metaPath),
+        readJsonSafe(storageStatePath),
+        fs.stat(storageStatePath).catch(() => fs.stat(userDir).catch(() => null)),
+      ]);
+
+      if (!meta && !state) continue;
+
+      const userId = meta?.userId ? String(meta.userId) : hash;
+      const cookies = Array.isArray(state?.cookies) ? state.cookies : [];
+      const origins = Array.isArray(state?.origins) ? state.origins : [];
+      const domains = [...new Set(cookies.map((c) => c?.domain).filter(Boolean))];
+      const updatedAt = meta?.updatedAt || (stat?.mtime ? stat.mtime.toISOString() : null);
+
+      profileMap.set(userId, {
+        userId,
+        hash,
+        active: false,
+        tabsCount: 0,
+        persisted: Boolean(state),
+        cookiesCount: cookies.length,
+        originsCount: origins.length,
+        domains,
+        updatedAt,
+        sizeBytes: stat?.size || 0,
+      });
+    }
+
+    // 2. Merge live active sessions from memory
+    const liveSessions = ctx.sessions instanceof Map ? ctx.sessions : null;
+    for (const [userId, context] of activeSessions) {
+      const uid = String(userId);
+      const { userDir } = getUserPersistencePaths(profileDir, uid);
+      const hash = path.basename(userDir);
+      let tabsCount = 0;
+      try {
+        const sess = liveSessions?.get(uid);
+        if (sess?.tabGroups) {
+          for (const group of sess.tabGroups.values()) {
+            tabsCount += group.size || 0;
+          }
+        } else if (typeof context?.pages === 'function') {
+          tabsCount = context.pages().length;
+        }
+      } catch {
+        tabsCount = 0;
+      }
+
+      const existing = profileMap.get(uid);
+      if (existing) {
+        existing.active = true;
+        existing.tabsCount = tabsCount;
+      } else {
+        profileMap.set(uid, {
+          userId: uid,
+          hash,
+          active: true,
+          tabsCount,
+          persisted: false,
+          cookiesCount: 0,
+          originsCount: 0,
+          domains: [],
+          updatedAt: new Date().toISOString(),
+          sizeBytes: 0,
+        });
+      }
+    }
+
+    const profiles = [...profileMap.values()].sort((a, b) => {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
+
+    return profiles;
+  }
+
+  async function handleListProfiles(req, res) {
+    try {
+      let profiles = await listProfilesData();
+
+      if (req.query.active === 'true' || req.query.active === '1') {
+        profiles = profiles.filter((p) => p.active);
+      } else if (req.query.active === 'false' || req.query.active === '0') {
+        profiles = profiles.filter((p) => !p.active);
+      }
+
+      if (req.query.domain) {
+        const needle = String(req.query.domain).toLowerCase();
+        profiles = profiles.filter((p) =>
+          p.domains.some((d) => String(d).toLowerCase().includes(needle))
+        );
+      }
+
+      if (req.query.q) {
+        const needle = String(req.query.q).toLowerCase();
+        profiles = profiles.filter(
+          (p) =>
+            p.userId.toLowerCase().includes(needle) ||
+            p.domains.some((d) => String(d).toLowerCase().includes(needle))
+        );
+      }
+
+      const activeCount = profiles.filter((p) => p.active).length;
+      const persistedCount = profiles.filter((p) => p.persisted).length;
+
+      res.json({
+        ok: true,
+        count: profiles.length,
+        activeCount,
+        persistedCount,
+        profileDir: path.resolve(profileDir),
+        profiles,
+      });
+    } catch (err) {
+      log('error', 'list profiles failed', { reqId: req.reqId, error: err.message });
+      res.status(500).json({ error: ctx.safeError(err) });
+    }
+  }
+
+  async function resolveStorageState(userId) {
+    const context = activeSessions.get(userId) || ctx.sessions?.get(userId)?.context;
+    const { metaPath, storageStatePath } = getUserPersistencePaths(profileDir, userId);
+
+    if (context) {
+      const state = await context.storageState(ctx.persistenceStorageStateOptions);
+      await checkpoint(userId, undefined, 'storage_export', state);
+      const meta = await readJsonSafe(metaPath);
+      return { state, active: true, persisted: true, updatedAt: meta?.updatedAt || new Date().toISOString() };
+    }
+
+    const persistedPath = await loadPersistedStorageState(profileDir, userId, logger);
+    if (persistedPath) {
+      const [state, meta] = await Promise.all([
+        readJsonSafe(persistedPath),
+        readJsonSafe(metaPath),
+      ]);
+      if (state) {
+        return { state, active: false, persisted: true, updatedAt: meta?.updatedAt || null };
+      }
+    }
+
+    return null;
+  }
+
+  async function handleGetStorageState(req, res) {
+    const userId = ctx.normalizeUserId(req.params.userId);
+    try {
+      const resolved = await resolveStorageState(userId);
+      if (!resolved) {
+        return res.status(404).json({ error: `No active or persisted profile for userId="${userId}"` });
+      }
+      log('info', 'storage_state exported', {
+        reqId: req.reqId,
+        userId,
+        active: resolved.active,
+        cookies: resolved.state.cookies?.length || 0,
+        origins: resolved.state.origins?.length || 0,
+      });
+      res.json(resolved.state);
+    } catch (err) {
+      log('error', 'storage_state export failed', { reqId: req.reqId, userId, error: err.message });
+      res.status(500).json({ error: ctx.safeError(err) });
+    }
+  }
+
+  async function handleGetProfile(req, res) {
+    const userId = ctx.normalizeUserId(req.params.userId);
+    try {
+      const resolved = await resolveStorageState(userId);
+      if (!resolved) {
+        return res.status(404).json({ error: `No active or persisted profile for userId="${userId}"` });
+      }
+      const cookies = Array.isArray(resolved.state.cookies) ? resolved.state.cookies : [];
+      const origins = Array.isArray(resolved.state.origins) ? resolved.state.origins : [];
+      const domains = [...new Set(cookies.map((c) => c?.domain).filter(Boolean))];
+      res.json({
+        ok: true,
+        userId,
+        active: resolved.active,
+        persisted: resolved.persisted,
+        updatedAt: resolved.updatedAt,
+        cookiesCount: cookies.length,
+        originsCount: origins.length,
+        domains,
+        cookies,
+        origins,
+      });
+    } catch (err) {
+      log('error', 'get profile failed', { reqId: req.reqId, userId, error: err.message });
+      res.status(500).json({ error: ctx.safeError(err) });
+    }
+  }
+
+  async function handleDeleteProfile(req, res) {
     const userId = ctx.normalizeUserId(req.params.userId);
     if (resettingUsers.has(userId)) {
       return res.status(409).json({ error: 'storage state reset already in progress' });
@@ -186,9 +408,10 @@ export async function register(app, ctx, pluginConfig = {}) {
       const clearedLive = await ctx.destroySession(userId, { reason: 'storage_reset' });
       await checkpointPromises.get(userId)?.catch(() => {});
 
-      const { storageStatePath, metaPath } = getUserPersistencePaths(profileDir, userId);
+      const { userDir, storageStatePath, metaPath } = getUserPersistencePaths(profileDir, userId);
       const removedPersisted = await removeIfExists(storageStatePath);
       await removeIfExists(metaPath);
+      await fs.rm(userDir, { recursive: true, force: true }).catch(() => {});
 
       log('info', 'session storage state reset', {
         reqId: req.reqId,
@@ -203,7 +426,14 @@ export async function register(app, ctx, pluginConfig = {}) {
     } finally {
       resettingUsers.delete(userId);
     }
-  });
+  }
 
-  log('info', 'persistence plugin: registered DELETE /sessions/:userId/storage_state');
+  app.get('/profiles', ctx.auth(), handleListProfiles);
+  app.get('/sessions', ctx.auth(), handleListProfiles);
+  app.get('/profiles/:userId', ctx.auth(), handleGetProfile);
+  app.get('/sessions/:userId/storage_state', ctx.auth(), handleGetStorageState);
+  app.delete('/profiles/:userId', ctx.auth(), handleDeleteProfile);
+  app.delete('/sessions/:userId/storage_state', ctx.auth(), handleDeleteProfile);
+
+  log('info', 'persistence plugin: registered GET/DELETE /profiles, /sessions, /sessions/:userId/storage_state');
 }
