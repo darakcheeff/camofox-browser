@@ -1482,9 +1482,27 @@ async function ensureBrowser() {
   return browserLaunchPromise;
 }
 
+// Optional prefix alias mapping: CAMOFOX_USER_ALIASES="hermes_=hermes,hermes-=hermes"
+const USER_ID_ALIAS_RULES = String(process.env.CAMOFOX_USER_ALIASES || '')
+  .split(',')
+  .map((entry) => entry.trim())
+  .filter(Boolean)
+  .map((entry) => {
+    const idx = entry.indexOf('=');
+    if (idx <= 0) return null;
+    return { prefix: entry.slice(0, idx).trim(), target: entry.slice(idx + 1).trim() };
+  })
+  .filter((r) => r && r.prefix && r.target);
+
 // Helper to normalize userId to string (JSON body may parse as number)
 function normalizeUserId(userId) {
-  return String(userId);
+  const raw = String(userId);
+  for (const rule of USER_ID_ALIAS_RULES) {
+    if (raw.startsWith(rule.prefix)) {
+      return rule.target;
+    }
+  }
+  return raw;
 }
 
 const sessionCreations = new Map();
